@@ -1,36 +1,40 @@
-# Okta IAM Compliance Toolkit
+# Okta & AWS IAM Compliance Toolkit
 
-Read-only Python scripts that turn two common Okta access controls into repeatable, evidence-producing checks, plus a write-up mapping IAM controls to SOC 2 and ISO 27001.
+Read-only Python scripts that turn common identity controls in **Okta** and **AWS IAM** into repeatable, evidence-producing checks, plus a write-up mapping IAM controls to SOC 2 and ISO 27001.
 
 | File | Control | What it does |
 |---|---|---|
-| `inactive_users_review.py` | Periodic access review | Flags inactive, never-used, stale pending and suspended accounts |
-| `mfa_admin_audit.py` | MFA and privileged access | Flags users without MFA, weak-factor-only users, admins without phishing-resistant MFA, dormant admins and too many Super Admins |
+| `inactive_users_review.py` | Okta: periodic access review | Flags inactive, never-used, stale pending and suspended accounts |
+| `mfa_admin_audit.py` | Okta: MFA and privileged access | Flags users without MFA, weak-factor-only users, admins without phishing-resistant MFA, dormant admins and too many Super Admins |
+| `aws_iam_audit.py` | AWS IAM: credentials and admin access | Flags root user risks, console users without MFA, inactive and never-used users, old or unused access keys, and too many administrators |
 | `docs/iam-control-mapping.md` | Write-up | Maps IAM controls to SOC 2 (CC6, CC7) and ISO 27001:2022 Annex A, with the audit evidence each one needs |
 
-Both scripts only make `GET` requests. They never change anything in Okta.
+The scripts are read-only. The Okta scripts only make `GET` requests. The AWS script reads the IAM credential report and policy assignments and changes nothing.
 
-## Quick start (no Okta account needed)
+## Quick start (no Okta or AWS account needed)
 
 ```bash
 pip install -r requirements.txt
 python inactive_users_review.py --demo
 python mfa_admin_audit.py --demo
+python aws_iam_audit.py --demo
 ```
 
-Demo mode uses fictional sample users and writes CSV reports to `reports/`.
+Demo mode uses fictional sample data and writes CSV reports to `reports/`.
 
 Example output:
 
 ```text
-MFA and admin audit run at 2026-11-25 12:59 UTC
-Active users: 8 | Admins: 5 | Super Admins: 4 (limit 3)
-  High   NO_MFA                       2
-  Medium WEAK_MFA_ONLY                1
-  High   ADMIN_NO_PHISHING_RESISTANT  2
-  High   ADMIN_DORMANT                1
-  High   TOO_MANY_SUPER_ADMINS        1
-Report written to reports/mfa_admin_audit.csv
+AWS IAM audit run at 2026-11-26 15:06 UTC
+IAM users: 8 | Admins: 4 (limit 2) | Findings: 11
+  High   ROOT_ACCESS_KEY          1
+  High   CONSOLE_NO_MFA           2
+  Medium INACTIVE_USER            3
+  Medium NEVER_USED               1
+  Medium ACCESS_KEY_NOT_ROTATED   2
+  Medium ACCESS_KEY_UNUSED        1
+  High   TOO_MANY_ADMINS          1
+Report written to reports/aws_iam_audit.csv
 ```
 
 ## Running against a real Okta org
@@ -52,17 +56,32 @@ python inactive_users_review.py --days 90 --grace 30
 python mfa_admin_audit.py --max-super-admins 3 --dormant-days 90
 ```
 
+## Running against a real AWS account
+
+1. Use credentials with read-only IAM permissions: `iam:GenerateCredentialReport`, `iam:GetCredentialReport`, `iam:ListEntitiesForPolicy` and `iam:GetGroup`. The AWS managed `SecurityAudit` policy includes these.
+2. Configure them the usual way (`aws configure`, a named profile, or environment variables).
+3. Run the check:
+
+```bash
+python aws_iam_audit.py --profile audit --days 90 --key-age 90 --max-admins 2
+```
+
+The script uses the [IAM credential report](https://docs.aws.amazon.com/IAM/latest/UserGuide/credential-reports.html), a single CSV that AWS generates for every IAM user and the root user, covering passwords, access keys and MFA. Administrators are users holding the AWS managed `AdministratorAccess` policy, either directly or through a group.
+
 ## Options
 
 | Option | Script | Default | Meaning |
 |---|---|---|---|
-| `--days` | inactive review | 90 | Days without sign-in before an account is flagged |
-| `--grace` | inactive review | 30 | Days a new account can stay unused or pending |
-| `--max-super-admins` | MFA/admin audit | 3 | Allowed number of Super Admins |
-| `--dormant-days` | MFA/admin audit | 90 | Days without sign-in before an admin is flagged |
-| `--output` | both | `reports/...csv` | Report path |
-| `--fail-on-findings` | both | off | Exit with code 1 when anything is flagged |
-| `--demo` | both | off | Use built-in sample data |
+| `--days` | inactive review, AWS audit | 90 | Days without activity before an account or key is flagged |
+| `--grace` | inactive review, AWS audit | 30 | Days a new account or key can stay unused |
+| `--max-super-admins` | MFA/admin audit | 3 | Allowed number of Okta Super Admins |
+| `--dormant-days` | MFA/admin audit | 90 | Days without sign-in before an Okta admin is flagged |
+| `--key-age` | AWS audit | 90 | Maximum age of an active access key |
+| `--max-admins` | AWS audit | 2 | Allowed number of users with AdministratorAccess |
+| `--profile` | AWS audit | none | AWS CLI profile to use |
+| `--output` | all | `reports/...csv` | Report path |
+| `--fail-on-findings` | all | off | Exit with code 1 when anything is flagged |
+| `--demo` | all | off | Use built-in sample data |
 
 ## Continuous control testing
 
@@ -70,18 +89,19 @@ With `--fail-on-findings`, each script can run on a schedule (cron, GitHub Actio
 
 ## Design notes
 
-- Handles Okta pagination (`Link: rel="next"`) and rate limits (HTTP 429 with `X-Rate-Limit-Reset`).
-- The MFA audit makes two API calls per active user, so large orgs take longer.
-- Phishing-resistant factors are treated as `webauthn`, `u2f` and `signed_nonce` (Okta FastPass). Weak factors are `sms`, `call`, `email` and `question`.
+- **Okta:** handles pagination (`Link: rel="next"`) and rate limits (HTTP 429 with `X-Rate-Limit-Reset`). The MFA audit makes two API calls per active user, so large orgs take longer. Phishing-resistant factors are treated as `webauthn`, `u2f` and `signed_nonce` (Okta FastPass). Weak factors are `sms`, `call`, `email` and `question`.
+- **AWS:** a user's activity is the most recent use of their password or any active access key. The admin check covers the `AdministratorAccess` managed policy only; custom policies granting full access need a separate review. IAM Identity Center (SSO) users are not part of the credential report.
 
 ## Project structure
 
 ```text
 okta-iam-compliance-toolkit/
 ├── okta_client.py              # read-only Okta API client
-├── sample_data.py              # fictional demo data
-├── inactive_users_review.py    # access review check
-├── mfa_admin_audit.py          # MFA and privileged access check
+├── sample_data.py              # fictional Okta demo data
+├── inactive_users_review.py    # Okta access review check
+├── mfa_admin_audit.py          # Okta MFA and privileged access check
+├── aws_iam_audit.py            # AWS IAM credential and admin check
+├── aws_sample_data.py          # fictional AWS demo data
 ├── docs/
 │   └── iam-control-mapping.md  # SOC 2 / ISO 27001 mapping write-up
 └── requirements.txt
